@@ -1,0 +1,560 @@
+#!/usr/bin/env bash
+# fixer — the fixer knows where every host lives.
+#
+# Pins lab domains to their IPs in /etc/hosts, so you never have to edit it by hand.
+#
+#   fixer add <IP> <domain> [domain...]       add (merges subdomains, updates IPs)
+#   fixer add <subdomain> [subdomain...]      reuse the IP of the parent domain
+#   <command> | fixer add [IP] [domain...] [-]
+#   fixer rm <domain|IP> [...]                remove a domain and its subdomains, or an IP
+#   fixer ls [text]                           list entries
+#   fixer undo                                undo (or redo) the last change
+#
+# FIXER_HOSTS_FILE: file to manage (default: /etc/hosts).
+
+set -uo pipefail
+export LC_ALL=C
+
+HOSTS_FILE="${FIXER_HOSTS_FILE-/etc/hosts}"
+
+if [[ -t 1 ]]; then
+  C_ADD=$'\e[32m' C_MOV=$'\e[33m' C_EQ=$'\e[34m' C_DEL=$'\e[35m' C_OFF=$'\e[0m'
+else
+  C_ADD='' C_MOV='' C_EQ='' C_DEL='' C_OFF=''
+fi
+if [[ -t 2 ]]; then C_ERR=$'\e[31m' C_ERR_OFF=$'\e[0m'; else C_ERR='' C_ERR_OFF=''; fi
+
+usage() {
+  cat <<'EOF'
+Usage:
+  fixer add <IP> <domain> [domain...]      add the domains to that IP
+  fixer add <subdomain> [subdomain...]     reuse the IP of a parent domain already in the file
+  <command> | fixer add [IP]               read the domains from standard input
+  <command> | fixer add [IP] <domain> -    arguments and standard input together
+  fixer rm <domain|IP> [...]               remove a domain and its subdomains, or an IP's line
+  fixer ls [text]                          list your entries (filter by IP or name)
+  fixer undo                               undo the last change (run it again to redo)
+
+Environment:
+  FIXER_HOSTS_FILE   file to manage (default: /etc/hosts)
+EOF
+}
+
+warn() {
+  printf '%s[!] %s%s\n' "$C_ERR" "$1" "$C_ERR_OFF" >&2
+}
+
+# Print each message line, colored by its prefix.
+say() {
+  local line
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      '[+]'*) printf '%s%s%s\n' "$C_ADD" "$line" "$C_OFF" ;;
+      '[~]'*) printf '%s%s%s\n' "$C_MOV" "$line" "$C_OFF" ;;
+      '[=]'*) printf '%s%s%s\n' "$C_EQ" "$line" "$C_OFF" ;;
+      '[-]'*) printf '%s%s%s\n' "$C_DEL" "$line" "$C_OFF" ;;
+      '[↺]'*) printf '%s%s%s\n' "$C_MOV" "$line" "$C_OFF" ;;
+      '[!] '*) warn "${line#'[!] '}" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <<<"$1"
+}
+
+is_ipv4() {
+  local o
+  local -a parts
+  [[ "$1" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+  IFS=. read -ra parts <<<"$1"
+  for o in "${parts[@]}"; do
+    ((10#$o <= 255)) || return 1
+  done
+}
+
+# Looks like an IPv6 address (hex digits, ':' and '.', optional zone), so it can be
+# reported as unsupported without mistaking a URL such as http://x.htb/ for one.
+looks_ipv6() {
+  [[ "$1" == *:* && "$1" =~ ^[0-9A-Fa-f:.]+(%[A-Za-z0-9]+)?$ ]]
+}
+
+# Lowercase, without one trailing dot (nmap/LDAP print "sequel.htb.").
+normalize_name() {
+  local n=${1,,}
+  printf '%s' "${n%.}"
+}
+
+# Labels of [a-z0-9_] with inner hyphens, at least one dot, and a last label that
+# contains a letter (rules out IPs and numeric junk).
+is_valid_name() {
+  [[ "$1" =~ ^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+$ ]] || return 1
+  [[ "${1##*.}" =~ [a-z] ]]
+}
+
+# awk program that loads a hosts file into per-line arrays.
+# "host" lines: first field is IPv4, except protected ones. Protected (prot): IPv6 and
+# 127.x lines with a localhost* name; they are never modified and never matched.
+# Comments, blank lines and junk are kept verbatim.
+AWK_PARSE='
+function norm(s) {
+  s = tolower(s)
+  sub(/\.$/, "", s)
+  return s
+}
+function has(i, name,    a, n, k) {
+  n = split(names[i], a, " ")
+  for (k = 1; k <= n; k++) if (norm(a[k]) == name) return 1
+  return 0
+}
+function rm_match(key, T) {
+  return key == T || (length(key) > length(T) && substr(key, length(key) - length(T)) == "." T)
+}
+function rebuild(i) {
+  return lead[i] ip[i] (sep[i] == "" ? " " : sep[i]) names[i] (comment[i] != "" ? " " comment[i] : "")
+}
+function has_localhost(s,    a, n, k) {
+  n = split(s, a, " ")
+  for (k = 1; k <= n; k++) if (tolower(a[k]) ~ /^localhost/) return 1
+  return 0
+}
+{
+  raw[NR] = $0
+  host[NR] = 0
+  line = $0
+  if (line ~ /^[ \t]*(#|$)/) next
+  match(line, /^[ \t]*/); lead[NR] = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+  match(line, /^[^ \t#]+/); tok = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+  v4 = (tok ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+  if (!v4 && tok !~ /:/) next
+  match(line, /^[ \t]*/); sep[NR] = substr(line, 1, RLENGTH); line = substr(line, RLENGTH + 1)
+  c = index(line, "#")
+  comment[NR] = c ? substr(line, c) : ""
+  if (c) line = substr(line, 1, c - 1)
+  gsub(/^[ \t]+|[ \t]+$/, "", line)
+  gsub(/[ \t]+/, " ", line)
+  ip[NR] = tok
+  names[NR] = line
+  if (!v4 || (tok ~ /^127\./ && has_localhost(line))) prot[NR] = 1
+  else host[NR] = 1
+}
+'
+
+# apply_one <input> <output> <ip> <domain>
+# Writes <output> only if something changes and prints the [+] / [~] / [=] message.
+apply_one() {
+  local in=$1 out=$2 ip=$3 dom=$4
+  rm -f -- "$out"
+  FIXER_OUT="$out" awk -v X="$ip" -v D="$dom" "$AWK_PARSE"'
+END {
+  OUT = ENVIRON["FIXER_OUT"]
+  for (i = 1; i <= NR; i++)
+    if (prot[i] && has(i, D))
+      print "[!] " D " is also on the protected line " ip[i] " (localhost), which is never modified and may take precedence"
+  m = 0; nd = 0
+  for (i = 1; i <= NR; i++) {
+    if (!host[i]) continue
+    if (!m && ip[i] == X) m = i
+    if (has(i, D)) dl[++nd] = i
+  }
+  if (nd == 0) {
+    if (m) { names[m] = (names[m] == "" ? D : names[m] " " D); mod[m] = 1 }
+    else newline = X " " D
+    print "[+] " D " -> " X
+  } else if (nd == 1 && ip[dl[1]] == X) {
+    print "[=] " D " already at " X
+    exit
+  } else {
+    # The lines involved (those holding D, plus the line of IP X) are merged into the
+    # first of them in the file, which takes IP X; the others are dropped.
+    for (k = 1; k <= nd; k++) inD[dl[k]] = 1
+    t = dl[1]
+    if (m && m < t) t = m
+    merged = ""; olds = ""; others = ""; cm = ""
+    for (i = 1; i <= NR; i++) {
+      if (!inD[i] && i != m) continue
+      if (comment[i] != "") cm = (cm == "" ? comment[i] : cm " " comment[i])
+      n = split(names[i], a, " ")
+      for (k = 1; k <= n; k++) {
+        key = norm(a[k])
+        if (!(key in seen)) { seen[key] = 1; merged = (merged == "" ? a[k] : merged " " a[k]) }
+        if (inD[i] && key != D && !(key in seeno)) { seeno[key] = 1; others = (others == "" ? a[k] : others ", " a[k]) }
+      }
+      if (inD[i] && ip[i] != X && !(ip[i] in seenip)) { seenip[ip[i]] = 1; olds = (olds == "" ? ip[i] : olds ", " ip[i]) }
+      if (i != t) del[i] = 1
+    }
+    ip[t] = X; names[t] = merged; comment[t] = cm; mod[t] = 1
+    if (olds == "")
+      print "[~] " D ": duplicate lines merged into " X
+    else
+      print "[~] " D ": " olds " -> " X (others != "" ? " (with " others ")" : "")
+  }
+  for (i = 1; i <= NR; i++) {
+    if (del[i]) continue
+    print (mod[i] ? rebuild(i) : raw[i]) > OUT
+  }
+  if (newline != "") print newline > OUT
+}' "$in"
+}
+
+# rm_one <input> <output> <target>: removes an IP (whole lines) or a domain and its
+# subdomains. Writes <output> (even if empty) only if something changed, prints [-]
+# per affected line, and exits 3 if nothing matched, or 4 if it only matched protected
+# lines.
+rm_one() {
+  local in=$1 out=$2
+  rm -f -- "$out"
+  FIXER_OUT="$out" FIXER_TARGET="$3" awk "$AWK_PARSE"'
+END {
+  OUT = ENVIRON["FIXER_OUT"]
+  T = ENVIRON["FIXER_TARGET"]
+  isip = (T ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+  changed = 0; nprot = 0; warns = ""
+  for (i = 1; i <= NR; i++) {
+    if (prot[i]) {
+      if (isip) { if (ip[i] == T) nprot++; continue }
+      n = split(names[i], a, " ")
+      for (k = 1; k <= n; k++)
+        if (rm_match(norm(a[k]), T)) {
+          nprot++
+          warns = warns "[!] " a[k] " is also on the protected line " ip[i] " (localhost), which is never modified and may take precedence\n"
+        }
+      continue
+    }
+    if (!host[i]) continue
+    if (isip) {
+      if (ip[i] == T) { del[i] = 1; changed = 1; print "[-] " T (names[i] != "" ? ": " names[i] : "") }
+      continue
+    }
+    n = split(names[i], a, " "); keep = ""; gone = ""
+    for (k = 1; k <= n; k++) {
+      if (rm_match(norm(a[k]), T))
+        gone = (gone == "" ? a[k] : gone ", " a[k])
+      else
+        keep = (keep == "" ? a[k] : keep " " a[k])
+    }
+    if (gone == "") continue
+    changed = 1
+    print "[-] " gone " (" ip[i] ")"
+    if (keep == "") del[i] = 1
+    else { names[i] = keep; mod[i] = 1 }
+  }
+  if (!changed) exit (nprot ? 4 : 3)
+  printf "%s", warns
+  printf "" > OUT
+  for (i = 1; i <= NR; i++)
+    if (!del[i]) print (mod[i] ? rebuild(i) : raw[i]) > OUT
+}' "$in"
+}
+
+# keeps_lines <file>: rc 0 if some line is one rm never removes (protected, comment,
+# blank...); rc 1 if every line is a host line. Any other rc (awk failure) is treated
+# like 0, so the "empty result" guard is never relaxed by mistake.
+keeps_lines() {
+  awk "$AWK_PARSE"'
+END {
+  for (i = 1; i <= NR; i++) if (!host[i]) exit 0
+  exit 1
+}' "$1"
+}
+
+# lookup_ip <file> <name>: IP of the first line that holds the name.
+lookup_ip() {
+  awk -v D="$2" "$AWK_PARSE"'
+END {
+  for (i = 1; i <= NR; i++)
+    if (host[i] && has(i, D)) { print ip[i]; exit 0 }
+  exit 1
+}' "$1"
+}
+
+# infer_ip <file> <domain>: tries the domain, then each parent, never going below
+# two labels (dev.a.htb -> a.htb, never htb).
+infer_ip() {
+  local cand=$2
+  while :; do
+    lookup_ip "$1" "$cand" && return 0
+    [[ "${cand#*.}" == *.* ]] || return 1
+    cand=${cand#*.}
+  done
+}
+
+# write_hosts <tmp> <dest> [1 = an empty result is allowed]: does nothing if both are
+# identical; otherwise backs up <dest> to <dest>.bak and writes with tee (keeps the
+# inode and permissions). Uses sudo only if the file or its directory (for the .bak)
+# is not writable.
+write_hosts() {
+  local tmp=$1 dest=$2 allow_empty=${3:-0}
+  local -a priv=()
+  cmp -s -- "$tmp" "$dest" && return 0
+  if [[ "$allow_empty" != 1 && ! -s "$tmp" && -s "$dest" ]]; then
+    warn "result is empty; nothing was written to $dest"
+    return 1
+  fi
+  if [[ ! -w "$dest" || ! -w "$(dirname -- "$dest")" ]]; then
+    priv=(sudo)
+  fi
+  if ! "${priv[@]}" cp -p -- "$dest" "$dest.bak"; then
+    warn "could not create backup $dest.bak; nothing was written"
+    return 1
+  fi
+  if ! "${priv[@]}" tee -- "$dest" <"$tmp" >/dev/null; then
+    warn "could not write $dest; the previous version is in $dest.bak"
+    return 1
+  fi
+}
+
+# check_hosts_file: rc 0 if HOSTS_FILE is readable; otherwise warns and returns 2 (empty) or 1.
+check_hosts_file() {
+  if [[ -z "$HOSTS_FILE" ]]; then
+    warn "FIXER_HOSTS_FILE is empty; unset it or point it to a file"
+    return 2
+  fi
+  if [[ ! -f "$HOSTS_FILE" || ! -r "$HOSTS_FILE" ]]; then
+    warn "cannot read $HOSTS_FILE"
+    return 1
+  fi
+}
+
+WORK_DIR=""
+cleanup() {
+  [[ -n "$WORK_DIR" ]] && rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
+
+cmd_add() {
+  local ip="" raw d dip cur next msg rc=0 from_stdin=0
+  local -a doms=() words
+
+  if [[ -z "$HOSTS_FILE" ]]; then
+    check_hosts_file
+    return
+  fi
+  if (($# > 0)) && looks_ipv6 "$1"; then
+    warn "$1: IPv6 not supported"
+    return 2
+  fi
+  if (($# > 0)) && [[ "$1" =~ ^[0-9.]+$ ]]; then
+    if ! is_ipv4 "$1"; then
+      warn "$1: invalid IP"
+      return 2
+    fi
+    ip=$1
+    shift
+  fi
+  for raw in "$@"; do
+    if [[ "$raw" == - ]]; then from_stdin=1; else doms+=("$raw"); fi
+  done
+  if ((${#doms[@]} == 0)) && [[ ! -t 0 ]]; then
+    from_stdin=1
+  elif ((from_stdin == 0)) && [[ -p /dev/stdin ]]; then
+    warn "ignoring standard input because domains were given as arguments; add '-' to read it too"
+  fi
+  if ((from_stdin)); then
+    while read -ra words || ((${#words[@]})); do
+      doms+=("${words[@]}")
+    done
+  fi
+  if ((${#doms[@]} == 0)); then
+    usage >&2
+    return 2
+  fi
+  check_hosts_file || return
+
+  WORK_DIR=$(mktemp -d) || return 1
+  cur="$WORK_DIR/cur"
+  next="$WORK_DIR/next"
+  cp -- "$HOSTS_FILE" "$cur" || return 1
+
+  for raw in "${doms[@]}"; do
+    raw=${raw//$'\r'/}
+    [[ -z "$raw" ]] && continue
+    d=$(normalize_name "$raw")
+    if ! is_valid_name "$d"; then
+      warn "$raw: invalid hostname"
+      rc=1
+      continue
+    fi
+    dip=$ip
+    if [[ -z "$dip" ]] && ! dip=$(infer_ip "$cur" "$d"); then
+      warn "$d: no parent domain found in $HOSTS_FILE; give the IP: fixer add <IP> $d"
+      rc=1
+      continue
+    fi
+    if ! msg=$(apply_one "$cur" "$next" "$dip" "$d"); then
+      warn "error processing $d; nothing was written"
+      return 1
+    fi
+    say "$msg"
+    [[ -e "$next" ]] && mv -- "$next" "$cur"
+  done
+
+  write_hosts "$cur" "$HOSTS_FILE" || return 1
+  return "$rc"
+}
+
+cmd_rm() {
+  local raw t cur next msg st rc=0 allow_empty=0
+  if (($# == 0)); then
+    usage >&2
+    return 2
+  fi
+  check_hosts_file || return
+
+  WORK_DIR=$(mktemp -d) || return 1
+  cur="$WORK_DIR/cur"
+  next="$WORK_DIR/next"
+  cp -- "$HOSTS_FILE" "$cur" || return 1
+  # An empty result is only legitimate if the file has nothing rm would keep.
+  keeps_lines "$cur"
+  [[ $? -eq 1 ]] && allow_empty=1
+
+  for raw in "$@"; do
+    raw=${raw//$'\r'/}
+    if looks_ipv6 "$raw"; then
+      warn "$raw: IPv6 not supported"
+      rc=1
+      continue
+    fi
+    if [[ "$raw" =~ ^[0-9.]+$ ]]; then
+      if ! is_ipv4 "$raw"; then
+        warn "$raw: invalid IP"
+        rc=1
+        continue
+      fi
+      t=$raw
+    else
+      t=$(normalize_name "$raw")
+      if ! is_valid_name "$t"; then
+        warn "$raw: invalid hostname"
+        rc=1
+        continue
+      fi
+    fi
+    msg=$(rm_one "$cur" "$next" "$t")
+    st=$?
+    case $st in
+      0)
+        say "$msg"
+        mv -- "$next" "$cur"
+        ;;
+      3)
+        # Was it in the original file? Then an earlier target already removed it.
+        if ! rm_one "$HOSTS_FILE" "$WORK_DIR/probe" "$t" >/dev/null; then
+          warn "$raw: not found in $HOSTS_FILE"
+          rc=1
+        fi
+        ;;
+      4)
+        warn "$raw: only on protected lines (localhost), which are never modified"
+        rc=1
+        ;;
+      *)
+        warn "error processing $raw; nothing was written"
+        return 1
+        ;;
+    esac
+  done
+
+  write_hosts "$cur" "$HOSTS_FILE" "$allow_empty" || return 1
+  return "$rc"
+}
+
+# cmd_undo: swaps the file and its .bak (with tee, to keep inodes and permissions);
+# running it again redoes the change.
+cmd_undo() {
+  local bak prev bakc
+  local -a priv=()
+  if (($# > 0)); then
+    usage >&2
+    return 2
+  fi
+  check_hosts_file || return
+  bak="$HOSTS_FILE.bak"
+  if [[ ! -f "$bak" || ! -r "$bak" ]]; then
+    warn "no backup found ($bak)"
+    return 1
+  fi
+  if cmp -s -- "$HOSTS_FILE" "$bak"; then
+    say "[=] $HOSTS_FILE is identical to $bak; nothing to undo"
+    return 0
+  fi
+  if [[ ! -s "$bak" && -s "$HOSTS_FILE" ]]; then
+    warn "$bak is empty; not restoring"
+    return 1
+  fi
+  [[ -w "$HOSTS_FILE" && -w "$bak" ]] || priv=(sudo)
+
+  WORK_DIR=$(mktemp -d) || return 1
+  prev="$WORK_DIR/undone"
+  bakc="$WORK_DIR/bak"
+  cp -- "$HOSTS_FILE" "$prev" || return 1
+  cp -- "$bak" "$bakc" || return 1
+  # If anything fails, WORK_DIR is kept (not removed on exit) so the version being
+  # undone is never lost.
+  if ! "${priv[@]}" tee -- "$HOSTS_FILE" <"$bakc" >/dev/null; then
+    WORK_DIR=""
+    warn "could not restore $HOSTS_FILE (it may be incomplete); the version you were undoing is in $prev and the backup is still in $bak"
+    return 1
+  fi
+  if ! "${priv[@]}" tee -- "$bak" <"$prev" >/dev/null; then
+    WORK_DIR=""
+    warn "$HOSTS_FILE restored, but could not save the undone version to $bak; it is in $prev"
+    return 1
+  fi
+  say "[↺] $HOSTS_FILE restored from $bak (run 'fixer undo' again to redo)"
+}
+
+# cmd_ls [text]: non-protected, non-comment lines, filtered by substring.
+cmd_ls() {
+  if (($# > 1)); then
+    usage >&2
+    return 2
+  fi
+  check_hosts_file || return
+  FIXER_FILTER="${1:-}" awk "$AWK_PARSE"'
+END {
+  F = tolower(ENVIRON["FIXER_FILTER"])
+  found = 0
+  for (i = 1; i <= NR; i++) {
+    if (!host[i]) continue
+    if (F != "" && !index(tolower(ip[i] " " names[i]), F)) continue
+    if (names[i] == "") print ip[i]
+    else printf "%-16s %s\n", ip[i], names[i]
+    found = 1
+  }
+  exit (F != "" && !found) ? 1 : 0
+}' "$HOSTS_FILE"
+}
+
+main() {
+  if [[ "${2:-}" == -h || "${2:-}" == --help ]]; then
+    usage
+    return 0
+  fi
+  case "${1:-}" in
+    add)
+      shift
+      cmd_add "$@"
+      ;;
+    rm)
+      shift
+      cmd_rm "$@"
+      ;;
+    ls)
+      shift
+      cmd_ls "$@"
+      ;;
+    undo)
+      shift
+      cmd_undo "$@"
+      ;;
+    -h | --help)
+      usage
+      ;;
+    *)
+      usage >&2
+      return 2
+      ;;
+  esac
+}
+
+main "$@"
