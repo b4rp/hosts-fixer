@@ -182,3 +182,7 @@ who can edit it.
 
 - IPv4 only. IPv6 targets are refused.
 - One level of undo: a new change after `undo` replaces the backup.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
